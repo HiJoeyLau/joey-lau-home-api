@@ -1,13 +1,17 @@
 """邮件组装与发送。
 
-- 未配置 SMTP_HOST 时进入 outbox 模式：把邮件写入 data/outbox/{id}.eml，
-  方便本地查看完整邮件内容，不真的联网发信。
+- 未配置 SMTP_HOST / RESEND_API_KEY 时进入 outbox 模式：把邮件写入
+  data/outbox/{id}.eml，方便本地查看完整邮件内容，不真的联网发信。
+- 配置 RESEND_API_KEY 时通过 Resend 的 HTTPS 接口发信（适合封禁 SMTP 端口的免费云平台）。
 - 配置 SMTP 后使用标准库 smtplib 发信，收件人固定为站点所有者。
 """
 from __future__ import annotations
 
+import json
 import logging
 import smtplib
+import urllib.error
+import urllib.request
 from email.message import EmailMessage
 
 from app.config import settings
@@ -15,6 +19,8 @@ from app.constants import TOPIC_LABELS
 from app.models import ContactMessage
 
 logger = logging.getLogger("app.mailer")
+
+RESEND_ENDPOINT = "https://api.resend.com/emails"
 
 
 def build_email(record: ContactMessage) -> EmailMessage:
@@ -69,10 +75,46 @@ def _send_via_smtp(message: EmailMessage) -> None:
         smtp.send_message(message)
 
 
+def _send_via_resend(message: EmailMessage) -> None:
+    """调用 Resend HTTPS 接口发信，绕开云平台对 SMTP 端口的封锁。"""
+    payload = {
+        "from": settings.resend_from,
+        "to": [settings.owner_email],
+        "subject": message["Subject"],
+        "text": message.get_content()
+    }
+    reply_to = message["Reply-To"]
+    if reply_to:
+        payload["reply_to"] = str(reply_to)
+
+    request = urllib.request.Request(
+        RESEND_ENDPOINT,
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {settings.resend_api_key}",
+            "Content-Type": "application/json",
+            # Resend 前置了 Cloudflare，缺少 UA 会被 1010 拦截
+            "User-Agent": "joey-lau-home-api/1.0"
+        },
+        method="POST"
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            response.read()
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")[:500]
+        raise RuntimeError(f"Resend 发送失败：HTTP {exc.code} {detail}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Resend 网络异常：{exc.reason}") from exc
+
+
 def deliver(record: ContactMessage) -> None:
     """发送通知邮件，失败时抛出异常交给 worker 做退避重试。"""
     message = build_email(record)
     if settings.email_delivery_mode == "outbox":
         _write_to_outbox(record, message)
+        return
+    if settings.email_delivery_mode == "resend":
+        _send_via_resend(message)
         return
     _send_via_smtp(message)

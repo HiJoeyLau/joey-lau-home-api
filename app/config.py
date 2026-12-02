@@ -48,6 +48,10 @@ class Settings:
             os.getenv("OUTBOX_DIR", str(data_dir / "outbox"))
         )
 
+        # Resend HTTPS 邮件接口：Render 免费实例封禁 SMTP 端口时使用
+        self.resend_api_key = os.getenv("RESEND_API_KEY", "").strip()
+        self.resend_from = os.getenv("RESEND_FROM", "onboarding@resend.dev").strip()
+
         self.rate_limit_per_hour = int(os.getenv("RATE_LIMIT_PER_HOUR", "10"))
         self.retention_days = int(os.getenv("MESSAGE_RETENTION_DAYS", "90"))
         self.worker_poll_seconds = float(os.getenv("WORKER_POLL_SECONDS", "2"))
@@ -61,7 +65,9 @@ class Settings:
 
     @property
     def email_delivery_mode(self) -> str:
-        """smtp：真实发信；outbox：本地文件模拟发送。"""
+        """resend：HTTPS 邮件接口；smtp：真实发信；outbox：本地文件模拟发送。"""
+        if self.resend_api_key:
+            return "resend"
         return "smtp" if self.smtp_host else "outbox"
 
 
